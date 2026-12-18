@@ -171,3 +171,35 @@ def test_list_shows_a_snooze_without_changing_the_repeat_time(store, fake_llm):
     say("snooze it for 30 minutes")
     reply = say("what are my reminders?").reply
     assert "every day at 8:00 PM" in reply and "snoozed until today at 2:30 PM" in reply
+
+
+@pytest.mark.parametrize(
+    "message, seconds",
+    [
+        ("in 30 seconds", 30),
+        ("in 90 secs", 90),
+        ("in a minute and 30 seconds", 90),
+        ("in 2 minutes 15 seconds", 135),
+        ("45 seconds from now", 45),
+        ("in half a minute", 30),
+    ],
+)
+def test_seconds(message, seconds):
+    assert (resolve(parse(message, NOW), NOW) - NOW).total_seconds() == seconds
+
+
+def test_reminder_in_seconds_is_registered_and_snoozable(store, fake_llm):
+    assert "2:00:30 PM" in say("remind me in 30 seconds to check the oven").reply
+    assert only(store)["content"] == "check the oven"
+    say("snooze it for 45 seconds")
+    assert (only(store)["snoozed_until"] - NOW).total_seconds() == 45
+
+
+@pytest.mark.parametrize("repeat, kept", [(None, False), ("daily", True)])
+def test_done_deletes_only_one_time_reminders(store, repeat, kept):
+    async def scenario():
+        row = await reminders.create_reminder_db(None, "x", at(12, 1, 9), repeat, "Europe/Berlin")
+        await reminders.dismiss_reminder(None, row)
+
+    asyncio.run(scenario())
+    assert bool(store) is kept

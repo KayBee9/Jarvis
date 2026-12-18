@@ -18,11 +18,19 @@ type Props = {
   onAlert: (text: string) => void;
 };
 
+const SNOOZES: [string, number][] = [
+  ["1 min", 60],
+  ["10 min", 600],
+  ["1 hour", 3600],
+];
+
 const buttonClass = "rounded-full border border-border px-3 py-1 text-xs text-muted hover:text-foreground";
 
 // Due-reminder alerts and the Undo bar shown after a reminder is set or changed.
 export default function Reminders({ apiBaseUrl, undoToken, onUndoClose, onAlert }: Props) {
   const [due, setDue] = useState<Reminder[]>([]);
+  // The alert whose custom snooze field is open, and what has been typed into it.
+  const [custom, setCustom] = useState<{ id: string; amount: string; unit: number } | null>(null);
   // Alerts already spoken, so each one is read out once.
   const announced = useRef<Set<string>>(new Set());
   // The polling effect runs once, so it reaches the latest callback through a ref.
@@ -49,7 +57,7 @@ export default function Reminders({ apiBaseUrl, undoToken, onUndoClose, onAlert 
       }
     }
     void poll();
-    const interval = setInterval(poll, 10000);
+    const interval = setInterval(poll, 2000) // short, so "in 30 seconds" is on time;
     return () => clearInterval(interval);
   }, [apiBaseUrl]);
 
@@ -99,13 +107,54 @@ export default function Reminders({ apiBaseUrl, undoToken, onUndoClose, onAlert 
                 >
                   Done
                 </button>
-                <button type="button" onClick={() => answer(r, "snooze", { minutes: 10 })} className={buttonClass}>
-                  Snooze 10 min
-                </button>
-                <button type="button" onClick={() => answer(r, "snooze", { minutes: 60 })} className={buttonClass}>
-                  Snooze 1 hour
+                {SNOOZES.map(([label, seconds]) => (
+                  <button key={label} type="button" onClick={() => answer(r, "snooze", { seconds })} className={buttonClass}>
+                    Snooze {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setCustom(custom?.id === r.id ? null : { id: r.id, amount: "5", unit: 60 })}
+                  className={buttonClass}
+                >
+                  Custom
                 </button>
               </div>
+              {custom?.id === r.id && (
+                <form
+                  className="mt-2 flex items-center gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void answer(r, "snooze", { seconds: Number(custom.amount) * custom.unit });
+                    setCustom(null);
+                  }}
+                >
+                  <input
+                    type="number"
+                    min={1}
+                    max={Math.floor(604800 / custom.unit)}
+                    required
+                    autoFocus
+                    aria-label="Snooze length"
+                    value={custom.amount}
+                    onChange={(e) => setCustom({ ...custom, amount: e.target.value })}
+                    className="w-20 rounded-full border border-border bg-background px-3 py-1 text-base outline-none"
+                  />
+                  <select
+                    aria-label="Snooze unit"
+                    value={custom.unit}
+                    onChange={(e) => setCustom({ ...custom, unit: Number(e.target.value) })}
+                    className="rounded-full border border-border bg-background px-2 py-1 text-xs"
+                  >
+                    <option value={1}>seconds</option>
+                    <option value={60}>minutes</option>
+                    <option value={3600}>hours</option>
+                  </select>
+                  <button type="submit" className={buttonClass}>
+                    Snooze
+                  </button>
+                </form>
+              )}
             </div>
           ))}
         </div>

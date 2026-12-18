@@ -105,12 +105,14 @@ async def edit_reminder(
 
 
 async def dismiss_reminder(conn: asyncpg.Connection, reminder: dict) -> None:
-    """Finish the current alert. A repeating reminder moves on to its next occurrence."""
+    """Finish the current alert. A one-time reminder is deleted; a repeating one
+    moves on to its next occurrence."""
+    if not reminder["repeat"]:
+        await delete_reminder_db(conn, reminder["id"])
+        return
     now = datetime.now(timezone.utc)
     changed = {**reminder, "snoozed_until": None}
-    if not reminder["repeat"]:
-        changed["completed_at"] = now
-    elif reminder["due_at"] <= now:
+    if reminder["due_at"] <= now:
         tz = ZoneInfo(reminder["timezone"])
         changed["due_at"] = next_occurrence(
             reminder["anchor_at"].astimezone(tz), reminder["repeat"], now
@@ -118,7 +120,7 @@ async def dismiss_reminder(conn: asyncpg.Connection, reminder: dict) -> None:
     await update_reminder_db(conn, changed)
 
 
-async def snooze_reminder(conn: asyncpg.Connection, reminder: dict, minutes: int) -> datetime:
-    until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+async def snooze_reminder(conn: asyncpg.Connection, reminder: dict, seconds: int) -> datetime:
+    until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
     await update_reminder_db(conn, {**reminder, "snoozed_until": until})
     return until

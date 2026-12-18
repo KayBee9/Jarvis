@@ -11,13 +11,14 @@ MONTHS = ["january", "february", "march", "april", "may", "june", "july",
 _NUMBERS = {
     "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
     "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
-    "fifteen": 15, "twenty": 20, "thirty": 30, "forty five": 45,
+    "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "forty five": 45, "fifty": 50,
+    "sixty": 60, "ninety": 90,
 }
 # Default clock time for "tomorrow morning", "tonight", ...
 _PERIODS = {"morning": 9, "afternoon": 15, "evening": 18, "night": 20}
 
 _NUM = r"(?:\d+|" + "|".join(sorted(_NUMBERS, key=len, reverse=True)) + r")"
-_UNIT = r"(?:minutes?|mins?|hours?|hrs?|days?|weeks?|months?)"
+_UNIT = r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)"
 _DAY = "|".join(WEEKDAYS)
 _MONTH = "|".join(MONTHS)
 
@@ -53,6 +54,8 @@ def _number(word: str) -> int:
 def _duration(amount: str, unit: str) -> timedelta:
     n = _number(amount)
     unit = unit.lower()
+    if unit.startswith("s"):
+        return timedelta(seconds=n)
     if unit.startswith("mi"):
         return timedelta(minutes=n)
     if unit.startswith("h"):
@@ -119,12 +122,16 @@ def parse(text: str, now: datetime, moving: bool = False) -> When:
         found.repeat = "yearly"
 
     # Durations
+    span = rf"({_NUM}) ({_UNIT})(?:(?: and)? ({_NUM}) ({_UNIT}))?"
     if take(r"\bin half an hour\b"):
         found.delta = timedelta(minutes=30)
-    elif m := take(rf"\bin ({_NUM}) ({_UNIT})(?: and ({_NUM}) ({_UNIT}))?\b"):
-        found.delta = _duration(m[1], m[2])
-        if m[3]:
-            found.delta += _duration(m[3], m[4])
+    elif take(r"\bin half a minute\b"):
+        found.delta = timedelta(seconds=30)
+    elif m := take(rf"\b(?:in|after) {span}\b(?: from now\b)?|\b{span} from now\b"):
+        first = 1 if m[1] else 5
+        found.delta = _duration(m[first], m[first + 1])
+        if m[first + 2]:
+            found.delta += _duration(m[first + 2], m[first + 3])
     elif moving and (m := take(rf"\b(?:by |for |back (?:by )?)?({_NUM}) ({_UNIT})\b(?: (later|earlier)\b)?")):
         found.shift = _duration(m[1], m[2])
         if (m[3] or "").lower() == "earlier":
@@ -257,7 +264,9 @@ def next_occurrence(anchor: datetime, repeat: str, after: datetime) -> datetime:
 
 def describe(due: datetime, now: datetime, repeat: str | None = None) -> str:
     due = due.astimezone(now.tzinfo)
-    clock = due.strftime("%I:%M %p").lstrip("0")
+    # Seconds only matter for something that is about to happen.
+    exact = timedelta(0) < due - now < timedelta(minutes=5)
+    clock = due.strftime("%I:%M:%S %p" if exact else "%I:%M %p").lstrip("0")
     days = (due.date() - now.date()).days
     if days == 0:
         day = "today"

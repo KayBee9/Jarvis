@@ -576,8 +576,9 @@ async def dismiss_reminder(
         raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
 
     reminder = await reminders.get_reminder_db(conn, reminder_id)
+    # Already gone, e.g. dismissed on another device.
     if not reminder:
-        raise HTTPException(status_code=404, detail="Reminder not found")
+        return {"detail": "Dismissed"}
     # A second device dismissing the same alert must not skip the next occurrence.
     if reminder["due_at"] == payload.due_at and not reminder["completed_at"]:
         await reminders.dismiss_reminder(conn, reminder)
@@ -596,7 +597,7 @@ async def snooze_reminder(
     reminder = await reminders.get_reminder_db(conn, reminder_id)
     if not reminder or reminder["completed_at"]:
         raise HTTPException(status_code=404, detail="Reminder not found")
-    await reminders.snooze_reminder(conn, reminder, payload.minutes)
+    await reminders.snooze_reminder(conn, reminder, payload.seconds)
     return {"detail": "Snoozed"}
 
 

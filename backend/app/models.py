@@ -61,7 +61,7 @@ class ReminderDismissRequest(BaseModel):
     due_at: datetime
 
 class ReminderSnoozeRequest(BaseModel):
-    minutes: int = Field(ge=1, le=10080)
+    seconds: int = Field(ge=1, le=604800)  # up to a week
 
 class ReminderUpdateRequest(BaseModel):
     content: str = Field(min_length=1, max_length=500, pattern=r"\S")
