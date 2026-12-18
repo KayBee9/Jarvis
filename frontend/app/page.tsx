@@ -2,6 +2,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Reminders from "./Reminders";
+import RemindersPanel from "./RemindersPanel";
 
 const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 // Shape of one chat message held in component state.
@@ -56,6 +58,9 @@ export default function Home() {
   const [isGenerating, setIsGenerating] = useState(false);
   // AbortController for the current in-flight fetch, so a new Send can cancel it.
   const abortRef = useRef<AbortController | null>(null);
+
+  // Undo token for the reminder action Jarvis just took, if any.
+  const [reminderUndo, setReminderUndo] = useState<string | null>(null);
 
   // ID of the memory are successfully saved
   const [savedMemoryId, setSavedMemoryId] = useState<Set<string>>(new Set());
@@ -299,6 +304,7 @@ export default function Home() {
         body: JSON.stringify({
           message: userMessage.content,
           conversation_id: currentConvId,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
         signal: controller.signal,
       });
@@ -309,6 +315,8 @@ export default function Home() {
         conversationIdRef.current = convId;
         setConversationId(convId);
       }
+
+      setReminderUndo(response.headers.get("X-Reminder-Undo"));
 
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
@@ -625,6 +633,16 @@ export default function Home() {
     <main className="flex flex-1 min-h-0 flex-col items-center">
       <div className="jarvis-orb" aria-hidden="true" />
 
+      <Reminders
+        apiBaseUrl={apiBaseUrl}
+        undoToken={reminderUndo}
+        onUndoClose={() => setReminderUndo(null)}
+        onAlert={(text) => {
+          // Don't talk over a recording or a reply that's on its way.
+          if (!isRecording && !isGenerating) void SpeakText(text);
+        }}
+      />
+
       <button 
         type="button"
         onClick={() => setIsPanelOpen(true)}
@@ -632,6 +650,8 @@ export default function Home() {
       >
         Memories
       </button>
+
+      <RemindersPanel apiBaseUrl={apiBaseUrl} />
 
       <div className="flex w-full max-w-3xl flex-1 min-h-0 flex-col px-4 pt-16 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         <div className="flex-1 min-h-0 overflow-y-auto space-y-3">

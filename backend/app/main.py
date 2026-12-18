@@ -7,13 +7,14 @@ import json
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
+from zoneinfo import available_timezones
 
 import asyncpg
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
-from app import agent, embeddings, memories, voice
+from app import agent, embeddings, memories, reminder_chat, reminders, voice
 from app.config import get_settings
 from app.db import (
     add_message,
@@ -35,6 +36,10 @@ from app.models import (
     MemoryCreateRequest,
     SpeakRequest,
     PendingMemoryChanges,
+    Reminder,
+    ReminderDismissRequest,
+    ReminderSnoozeRequest,
+    ReminderUpdateRequest,
 )
 
 
@@ -63,7 +68,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Conversation-Id"],
+    expose_headers=["X-Conversation-Id", "X-Reminder-Undo"],
 )
 
 # Counts active SSE subscribers per conversation. When 0, the entry is removed.
@@ -237,6 +242,10 @@ def schedule_consolidation(conversation_id: UUID, delay: float = 10) -> None:
     task = asyncio.create_task(wait_and_run())
     pending_consolidations[conversation_id] = task
        
+async def _single_token(text: str) -> AsyncIterator[str]:
+    yield text
+
+
 @app.post("/api/chat")
 async def chat(
     payload: ChatRequest,
@@ -246,6 +255,7 @@ async def chat(
     history: list[dict[str, str]] = []
     relevant_memories: list[str] = []
     previous_summaries: list[str] = []
+    reminder: reminder_chat.Outcome | None = None
 
     if conn:
         if not conversation_id:
@@ -261,18 +271,23 @@ async def chat(
         memory_rows = await memories.list_memories_db(conn)
         relevant_memories = [m["content"] for m in memory_rows]
         previous_summaries = await fetch_conversation_summary(conn, conversation_id)
+        reminder = await reminder_chat.handle_message(
+            conn, conversation_id, payload.message, payload.timezone
+        )
     else:
         conversation_id = conversation_id or uuid4()
 
     async def event_stream() -> AsyncIterator[str]:
         full = ""
         try:
-            async for token in agent.stream_reply(
+            # A reminder request gets a reply built from what was actually done.
+            tokens = _single_token(reminder.reply) if reminder else agent.stream_reply(
                 payload.message,
                 history=history,
                 relevant_memories=relevant_memories,
                 previous_summaries=previous_summaries,
-            ):
+            )
+            async for token in tokens:
                 full += token
                 yield token
         except asyncio.CancelledError:
@@ -287,10 +302,14 @@ async def chat(
                     if count > settings.consolidation_interval:
                         schedule_consolidation(conversation_id)
 
+    headers = {"X-Conversation-Id": str(conversation_id)}
+    if reminder and reminder.undo_token:
+        headers["X-Reminder-Undo"] = reminder.undo_token
+
     return StreamingResponse(
         event_stream(),
         media_type="text/plain",
-        headers={"X-Conversation-Id": str(conversation_id)},
+        headers=headers,
     )
 
 @app.get("/api/greeting")
@@ -491,6 +510,107 @@ async def skip_memory_change(
         raise HTTPException(status_code=404, detail="Pending change not found")
 
     return {"detail": "Skipped"}
+
+
+@app.get("/api/reminders", response_model=list[Reminder])
+async def list_reminders(
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> list[dict]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+
+    return await reminders.list_reminders_db(conn)
+
+
+@app.put("/api/reminders/{reminder_id}")
+async def update_reminder(
+    reminder_id: UUID,
+    payload: ReminderUpdateRequest,
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> dict[str, str]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+    if payload.timezone not in available_timezones():
+        raise HTTPException(status_code=422, detail="Unknown timezone")
+    if payload.due_at and payload.due_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=422, detail="The time has already passed")
+
+    reminder = await reminders.get_reminder_db(conn, reminder_id)
+    if not reminder or reminder["completed_at"]:
+        raise HTTPException(status_code=404, detail="Reminder not found")
+    await reminders.edit_reminder(
+        conn, reminder, payload.content, payload.due_at, payload.repeat, payload.timezone
+    )
+    return {"detail": "Reminder updated"}
+
+
+@app.delete("/api/reminders/{reminder_id}")
+async def delete_reminder(
+    reminder_id: UUID,
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> dict[str, str]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+
+    await reminders.delete_reminder_db(conn, reminder_id)
+    return {"detail": "Reminder deleted"}
+
+
+@app.get("/api/reminders/due", response_model=list[Reminder])
+async def list_due_reminders(
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> list[dict]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+
+    return await reminders.list_due_reminders_db(conn)
+
+
+@app.post("/api/reminders/{reminder_id}/dismiss")
+async def dismiss_reminder(
+    reminder_id: UUID,
+    payload: ReminderDismissRequest,
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> dict[str, str]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+
+    reminder = await reminders.get_reminder_db(conn, reminder_id)
+    if not reminder:
+        raise HTTPException(status_code=404, detail="Reminder not found")
+    # A second device dismissing the same alert must not skip the next occurrence.
+    if reminder["due_at"] == payload.due_at and not reminder["completed_at"]:
+        await reminders.dismiss_reminder(conn, reminder)
+    return {"detail": "Dismissed"}
+
+
+@app.post("/api/reminders/{reminder_id}/snooze")
+async def snooze_reminder(
+    reminder_id: UUID,
+    payload: ReminderSnoozeRequest,
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> dict[str, str]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+
+    reminder = await reminders.get_reminder_db(conn, reminder_id)
+    if not reminder or reminder["completed_at"]:
+        raise HTTPException(status_code=404, detail="Reminder not found")
+    await reminders.snooze_reminder(conn, reminder, payload.minutes)
+    return {"detail": "Snoozed"}
+
+
+@app.post("/api/reminders/undo/{token}")
+async def undo_reminder_action(
+    token: str,
+    conn: asyncpg.Connection | None = Depends(get_db),
+) -> dict[str, str]:
+    if not conn:
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
+
+    if not await reminder_chat.undo(conn, token):
+        raise HTTPException(status_code=404, detail="Nothing to undo")
+    return {"detail": "Undone"}
 
 
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")

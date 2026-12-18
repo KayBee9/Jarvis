@@ -2,12 +2,13 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
     conversation_id: UUID | None = None
+    timezone: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -48,3 +49,22 @@ class PendingMemoryChanges(BaseModel):
     target_content: str
     proposed_content: str | None = None
     created_at: datetime
+
+class Reminder(BaseModel):
+    id: UUID
+    content: str
+    due_at: datetime
+    repeat: str | None = None
+    snoozed_until: datetime | None = None
+
+class ReminderDismissRequest(BaseModel):
+    due_at: datetime
+
+class ReminderSnoozeRequest(BaseModel):
+    minutes: int = Field(ge=1, le=10080)
+
+class ReminderUpdateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    due_at: AwareDatetime | None = None  # None keeps the current time
+    repeat: Literal["daily", "weekdays", "weekly", "monthly", "yearly"] | None = None
+    timezone: str
