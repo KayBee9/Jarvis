@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import TimeField from "./TimeField";
 
 type EventReminder = { seconds: number; every: boolean };
 
@@ -67,7 +68,7 @@ const pad = (n: number) => String(n).padStart(2, "0");
 const dayKey = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const toInput = (d: Date) => `${dayKey(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const addDays = (d: Date, days: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + days);
-const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { timeStyle: "short" });
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: true });
 const timezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 // The six weeks shown for a month, starting on a Monday.
@@ -179,10 +180,10 @@ export default function CalendarPanel({ apiBaseUrl }: { apiBaseUrl: string }) {
 
   // Keep the length when the start moves.
   function changeStart(start: string) {
-    if (!draft) return;
+    if (!draft || !start) return;
     const length = new Date(draft.end).getTime() - new Date(draft.start).getTime();
     const moved = new Date(new Date(start).getTime() + length);
-    const usable = start && !Number.isNaN(moved.getTime());
+    const usable = !Number.isNaN(moved.getTime());
     updateDraft({
       start,
       end: usable ? (draft.allDay ? moved.toISOString().slice(0, 10) : toInput(moved)) : draft.end,
@@ -397,14 +398,31 @@ export default function CalendarPanel({ apiBaseUrl }: { apiBaseUrl: string }) {
               <input type="checkbox" checked={draft.allDay} onChange={(e) => toggleAllDay(e.target.checked)} />
               All day
             </label>
-            <label className="mt-3 block text-xs text-muted">
-              Starts
-              <input type={draft.allDay ? "date" : "datetime-local"} required className={`${fieldClass} [color-scheme:dark]`} value={draft.start} onChange={(e) => changeStart(e.target.value)} />
-            </label>
-            <label className="mt-3 block text-xs text-muted">
-              Ends
-              <input type={draft.allDay ? "date" : "datetime-local"} required min={draft.start} className={`${fieldClass} [color-scheme:dark]`} value={draft.end} onChange={(e) => updateDraft({ end: e.target.value })} />
-            </label>
+            {(["start", "end"] as const).map((field) => {
+              const label = field === "start" ? "Starts" : "Ends";
+              const [date, time] = draft[field].split("T");
+              const change = (value: string) => (field === "start" ? changeStart(value) : updateDraft({ end: value }));
+              return (
+                <div key={field} className="mt-3 text-xs text-muted">
+                  <label className="block">
+                    {label}
+                    <input
+                      type="date"
+                      required
+                      min={field === "end" ? draft.start.slice(0, 10) : undefined}
+                      className={`${fieldClass} [color-scheme:dark]`}
+                      value={date}
+                      onChange={(e) => e.target.value && change(draft.allDay ? e.target.value : `${e.target.value}T${time}`)}
+                    />
+                  </label>
+                  {!draft.allDay && date && (
+                    <div className="mt-2">
+                      <TimeField label={label} value={time} onChange={(next) => change(`${date}T${next}`)} />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             <label className="mt-3 block text-xs text-muted">
               Repeat
               <select className={fieldClass} value={draft.repeat} onChange={(e) => updateDraft({ repeat: e.target.value })}>
