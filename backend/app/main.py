@@ -14,7 +14,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Resp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
-from app import agent, embeddings, memories, reminder_chat, reminders, voice
+from app import agent, calendar_chat, embeddings, memories, reminder_chat, reminders, voice
 from app.config import get_settings
 from app.db import (
     add_message,
@@ -271,7 +271,10 @@ async def chat(
         memory_rows = await memories.list_memories_db(conn)
         relevant_memories = [m["content"] for m in memory_rows]
         previous_summaries = await fetch_conversation_summary(conn, conversation_id)
-        reminder = await reminder_chat.handle_message(
+        # Calendar first; it passes on anything that is about reminders.
+        reminder = await calendar_chat.handle_message(
+            conn, conversation_id, payload.message, payload.timezone
+        ) or await reminder_chat.handle_message(
             conn, conversation_id, payload.message, payload.timezone
         )
     else:
@@ -280,7 +283,7 @@ async def chat(
     async def event_stream() -> AsyncIterator[str]:
         full = ""
         try:
-            # A reminder request gets a reply built from what was actually done.
+            # A calendar or reminder request gets a reply built from what was actually done.
             tokens = _single_token(reminder.reply) if reminder else agent.stream_reply(
                 payload.message,
                 history=history,
@@ -609,7 +612,7 @@ async def undo_reminder_action(
     if not conn:
         raise HTTPException(status_code=503, detail="DATABASE_URL is not configured")
 
-    if not await reminder_chat.undo(conn, token):
+    if not (await reminder_chat.undo(conn, token) or await calendar_chat.undo(conn, token)):
         raise HTTPException(status_code=404, detail="Nothing to undo")
     return {"detail": "Undone"}
 

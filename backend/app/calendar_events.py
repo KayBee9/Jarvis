@@ -1,0 +1,153 @@
+"""Calendar event storage and the expansion of repeating events (RRULE)."""
+from datetime import date, datetime, time, timedelta, timezone
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+import asyncpg
+from dateutil.rrule import rrulestr
+
+_FIELDS = (
+    "id", "title", "location", "starts_at", "ends_at", "all_day", "timezone", "recurrence",
+    "series_id", "original_start", "cancelled", "calendar_id", "google_id", "google_etag",
+    "dirty", "deleted",
+)
+_COLUMNS = ", ".join(_FIELDS)
+
+
+def new_event(title: str, starts_at: datetime, ends_at: datetime, timezone_name: str, **extra) -> dict:
+    event = dict.fromkeys(_FIELDS)
+    event.update(
+        id=uuid4(), title=title, starts_at=starts_at, ends_at=ends_at, timezone=timezone_name,
+        all_day=False, recurrence=[], cancelled=False, dirty=True, deleted=False,
+    )
+    event.update(extra)
+    return event
+
+
+async def list_events_db(conn: asyncpg.Connection) -> list[dict]:
+    """Every row, including exceptions and pending deletions. Fine for one person's calendar."""
+    rows = await conn.fetch(f"select {_COLUMNS} from calendar_events order by starts_at")
+    return [dict(row) for row in rows]
+
+
+async def save_event_db(conn: asyncpg.Connection, event: dict) -> None:
+    """Insert or overwrite one row."""
+    placeholders = ", ".join(f"${i}" for i in range(1, len(_FIELDS) + 1))
+    updates = ", ".join(f"{name} = excluded.{name}" for name in _FIELDS[1:])
+    await conn.execute(
+        f"insert into calendar_events ({_COLUMNS}) values ({placeholders}) "
+        f"on conflict (id) do update set {updates}",
+        *(event[name] for name in _FIELDS),
+    )
+
+
+async def delete_event_db(conn: asyncpg.Connection, event_id: UUID) -> None:
+    """Remove a row for good. Its exceptions go with it."""
+    await conn.execute("delete from calendar_events where id = $1", event_id)
+
+
+async def remove_event(conn: asyncpg.Connection, event: dict) -> None:
+    """Delete on the user's behalf: keep a marker if Google still has to be told."""
+    if event["google_id"]:
+        await save_event_db(conn, {**event, "deleted": True, "dirty": True})
+    else:
+        await delete_event_db(conn, event["id"])
+
+
+def utc_midnight(day: date) -> datetime:
+    return datetime.combine(day, time(), timezone.utc)
+
+
+def _rule(event: dict):
+    """The series' rule in wall-clock time, so 9:00 stays 9:00 across daylight saving."""
+    lines = [line for line in event["recurrence"] if line.startswith("RRULE")]
+    if not lines:
+        return None
+    if event["all_day"]:
+        start = event["starts_at"].astimezone(timezone.utc).replace(tzinfo=None)
+    else:
+        start = event["starts_at"].astimezone(ZoneInfo(event["timezone"]))
+    return rrulestr(lines[0], dtstart=start)
+
+
+def _excluded(event: dict) -> set[datetime]:
+    """Moments removed by EXDATE lines."""
+    found = set()
+    for line in event["recurrence"]:
+        if not line.startswith("EXDATE"):
+            continue
+        head, values = line.split(":", 1)
+        zone = head.partition("TZID=")[2].split(";")[0]
+        for value in values.split(","):
+            moment = datetime.strptime(value[:15], "%Y%m%dT%H%M%S" if "T" in value else "%Y%m%d")
+            tz = timezone.utc if value.endswith("Z") or not zone else ZoneInfo(zone)
+            found.add(moment.replace(tzinfo=tz).astimezone(timezone.utc))
+    return found
+
+
+def first_start(event: dict) -> datetime | None:
+    """The first moment at or after starts_at that the rule actually produces."""
+    rule = _rule(event)
+    if rule is None:
+        return event["starts_at"]
+    start = event["starts_at"]
+    if event["all_day"]:
+        found = rule.after(start.replace(tzinfo=None), inc=True)
+        return found.replace(tzinfo=timezone.utc) if found else None
+    return rule.after(start.astimezone(ZoneInfo(event["timezone"])), inc=True)
+
+
+def _local(event: dict, moment: datetime, tz) -> datetime:
+    if event["all_day"]:
+        return datetime.combine(moment.astimezone(timezone.utc).date(), time(), tz)
+    return moment.astimezone(tz)
+
+
+def occurrences(events: list[dict], start: datetime, end: datetime) -> list[dict]:
+    """Everything that overlaps [start, end), in order, in `start`'s timezone."""
+    tz = start.tzinfo
+    replaced: dict[UUID, set[datetime]] = {}
+    for event in events:
+        if event["series_id"]:
+            replaced.setdefault(event["series_id"], set()).add(event["original_start"])
+    removed = {event["id"] for event in events if event["deleted"]}
+    found = []
+
+    def add(event: dict, starts: datetime, original: datetime) -> None:
+        length = event["ends_at"] - event["starts_at"]
+        begin = _local(event, starts, tz)
+        finish = _local(event, starts + length, tz)
+        if begin < end and finish > start:
+            found.append({"event": event, "start": begin, "end": finish, "original": original})
+
+    for event in events:
+        if event["deleted"] or event["cancelled"] or event["series_id"] in removed:
+            continue
+        rule = None if event["series_id"] else _rule(event)
+        if rule is None:
+            add(event, event["starts_at"], event["original_start"] or event["starts_at"])
+            continue
+        skip = replaced.get(event["id"], set()) | _excluded(event)
+        length = event["ends_at"] - event["starts_at"]
+        low, high = start - length - timedelta(days=1), end + timedelta(days=1)
+        if event["all_day"]:
+            low, high = (d.astimezone(timezone.utc).replace(tzinfo=None) for d in (low, high))
+        for moment in rule.between(low, high, inc=True):
+            if event["all_day"]:
+                moment = moment.replace(tzinfo=timezone.utc)
+            if moment not in skip:
+                add(event, moment, moment)
+    return sorted(found, key=lambda o: (o["start"], o["event"]["title"]))
+
+
+def overlapping(events: list[dict], occurrence: dict) -> list[str]:
+    """Titles of other timed events that clash. All-day events don't count."""
+    if occurrence["event"]["all_day"]:
+        return []
+    own = {occurrence["event"]["id"], occurrence["event"]["series_id"]} - {None}
+    return [
+        other["event"]["title"]
+        for other in occurrences(events, occurrence["start"], occurrence["end"])
+        if not other["event"]["all_day"]
+        and not own & {other["event"]["id"], other["event"]["series_id"]}
+    ]

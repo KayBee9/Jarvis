@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     memory_llm_model: str = "llama3.2:3b" #"qwen2.5:14b"
     consolidation_interval: int = 5
+    google_client_id: str | None = None
+    google_client_secret: str | None = None
+    google_refresh_token: str | None = None
+    google_calendar_id: str | None = None
 
 
 

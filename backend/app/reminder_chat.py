@@ -237,6 +237,15 @@ async def _list(conn, message, now) -> Outcome:
     elif re.search(r"\bthis week\b", message, re.I):
         first, last = now.date(), now.date() + timedelta(days=6)
 
+    entries = await _entries(conn, first, last, now)
+    if not entries:
+        return Outcome("You have no reminders for then." if first else "You have no reminders.")
+    lines = "\n".join(f"- {text}" for _, text in sorted(entries, key=lambda e: e[0]))
+    return Outcome(f"Here's what you have:\n{lines}")
+
+
+async def _entries(conn, first, last, now) -> list[tuple[datetime, str]]:
+    """(time, description) per reminder, between two dates or all of them if `first` is None."""
     entries = []
     for reminder in await reminders.list_reminders_db(conn):
         due = (reminder["snoozed_until"] or reminder["due_at"]).astimezone(now.tzinfo)
@@ -254,11 +263,7 @@ async def _list(conn, message, now) -> Outcome:
                 break
             anchor = reminder["anchor_at"].astimezone(ZoneInfo(reminder["timezone"]))
             due = next_occurrence(anchor, reminder["repeat"], due).astimezone(now.tzinfo)
-
-    if not entries:
-        return Outcome("You have no reminders for then." if first else "You have no reminders.")
-    lines = "\n".join(f"- {text}" for _, text in sorted(entries, key=lambda e: e[0]))
-    return Outcome(f"Here's what you have:\n{lines}")
+    return entries
 
 
 async def _change(conn, conversation_id, intent, message, now) -> Outcome:
