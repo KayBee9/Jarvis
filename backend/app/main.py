@@ -14,7 +14,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Resp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
-from app import agent, calendar_chat, embeddings, memories, reminder_chat, reminders, voice
+from app import agent, calendar_api, calendar_chat, embeddings, event_reminders, memories, reminder_chat, reminders, voice
 from app.config import get_settings
 from app.db import (
     add_message,
@@ -70,6 +70,8 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Conversation-Id", "X-Reminder-Undo", "X-Undo-Label"],
 )
+
+app.include_router(calendar_api.router)
 
 # Counts active SSE subscribers per conversation. When 0, the entry is removed.
 active_streams: defaultdict[UUID, int] = defaultdict(int)
@@ -310,7 +312,7 @@ async def chat(
     headers = {"X-Conversation-Id": str(conversation_id)}
     if reminder and reminder.undo_token:
         headers["X-Reminder-Undo"] = reminder.undo_token
-        if calendar:
+        if calendar and calendar.undo_token in calendar_chat._undo:
             headers["X-Undo-Label"] = "Calendar updated"
 
     return StreamingResponse(
@@ -588,7 +590,9 @@ async def dismiss_reminder(
         return {"detail": "Dismissed"}
     # A second device dismissing the same alert must not skip the next occurrence.
     if reminder["due_at"] == payload.due_at and not reminder["completed_at"]:
-        await reminders.dismiss_reminder(conn, reminder)
+        # A reminder for every occurrence of an event moves on to the next one.
+        if not await event_reminders.advance(conn, reminder):
+            await reminders.dismiss_reminder(conn, reminder)
     return {"detail": "Dismissed"}
 
 

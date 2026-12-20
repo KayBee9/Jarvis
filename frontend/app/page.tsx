@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import Reminders from "./Reminders";
 import RemindersPanel from "./RemindersPanel";
+import CalendarPanel from "./CalendarPanel";
 
 const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 // Shape of one chat message held in component state.
@@ -656,6 +657,7 @@ export default function Home() {
       </button>
 
       <RemindersPanel apiBaseUrl={apiBaseUrl} />
+      <CalendarPanel apiBaseUrl={apiBaseUrl} />
 
       <div className="flex w-full max-w-3xl flex-1 min-h-0 flex-col px-4 pt-16 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         <div className="flex-1 min-h-0 overflow-y-auto space-y-3">

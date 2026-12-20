@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -68,3 +68,23 @@ class ReminderUpdateRequest(BaseModel):
     due_at: AwareDatetime | None = None  # None keeps the current time
     repeat: Literal["daily", "weekdays", "weekly", "monthly", "yearly"] | None = None
     timezone: str
+
+class EventReminder(BaseModel):
+    seconds: int | None = Field(default=None, ge=0, le=2419200)  # None removes it
+    every: bool = False  # every occurrence of a repeating event
+
+class CalendarEventRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    location: str | None = Field(default=None, max_length=500)
+    all_day: bool = False
+    start: AwareDatetime | None = None  # timed events
+    end: AwareDatetime | None = None
+    start_date: date | None = None  # all-day events; end_date is the last day
+    end_date: date | None = None
+    repeat: Literal["", "daily", "weekdays", "weekly", "monthly", "yearly"] | None = None  # None: unchanged
+    timezone: str
+    reminder: EventReminder | None = None  # None: unchanged
+
+class CalendarEventUpdateRequest(CalendarEventRequest):
+    original: AwareDatetime  # which occurrence was opened
+    scope: Literal["one", "series"] = "one"

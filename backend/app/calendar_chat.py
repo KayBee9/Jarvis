@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from app import agent, calendar_events as store, google_sync, reminder_chat
+from app import agent, calendar_events as store, event_reminders, google_sync, reminder_chat
 from app.reminder_chat import Outcome, _NEVER_MIND, _POLITE, _words
 from app.reminder_time import (
     MONTHS, WEEKDAYS, When, _DAY, _MONTH, _NUM, _UNIT, _duration, _number, describe, parse, resolve,
@@ -31,7 +31,11 @@ _PRONOUN = re.compile(r"\b(?:it|that)\b", re.I)
 _SERIES = re.compile(r"\b(?:series|all of (?:them|it)|all (?:the )?repeats|every one)\b|^\W*all\b", re.I)
 _SINGLE = re.compile(r"\b(?:just|only|this one|that one|single|once)\b|^\W*(?:this|one)\b", re.I)
 
-_CODES = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+_CODES = store.DAY_CODES
+_AMOUNT = rf"(?:{_NUM}) (?:{_UNIT})|half an hour"
+_BEFORE = re.compile(
+    _POLITE + rf"remind me (?:(?P<amount>{_AMOUNT}) before (?:(?:the|my) )?(?P<name>.+?)"
+    rf"|(?:about |of )?(?:(?:the|my) )?(?P<late_name>.+?) (?P<late_amount>{_AMOUNT}) before)\W*$", re.I)
 _ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "last": -1}
 
 CLASSIFY_PROMPT = """
@@ -81,6 +85,7 @@ async def undo(conn: asyncpg.Connection, token: str) -> bool:
         if current:
             restored.update(google_id=current["google_id"], calendar_id=current["calendar_id"])
         await store.save_event_db(conn, restored)
+    await event_reminders.refresh_safely(conn)
     return True
 
 
@@ -266,23 +271,32 @@ async def handle_message(
     now = (now or datetime.now(timezone.utc)).astimezone(tz)
 
     try:
-        waiting = _waiting.pop(conversation_id, None)
-        if waiting:
-            outcome = await _answer(conn, conversation_id, message, waiting, now)
-            if outcome:
-                return outcome
-        # Jarvis asked a reminder question: the answer belongs there.
-        if conversation_id in reminder_chat._waiting:
-            return None
-        if _SYNC.search(message):
-            return await _sync(conn, tz.key)
-        if _REMINDER.search(message):
-            _last.pop(conversation_id, None)  # "it" now means a reminder.
-            return None
-        return await _route(conn, conversation_id, message, now)
+        outcome = await _handle(conn, conversation_id, message, tz, now)
+        if outcome:
+            await event_reminders.refresh_safely(conn, now)
+        return outcome
     except asyncpg.PostgresError as error:
         print(f"[calendar] database error: {error}")
         return Outcome("I couldn't access your calendar, so nothing was changed.")
+
+
+async def _handle(conn, conversation_id, message, tz, now) -> Outcome | None:
+    waiting = _waiting.pop(conversation_id, None)
+    if waiting:
+        outcome = await _answer(conn, conversation_id, message, waiting, now)
+        if outcome:
+            return outcome
+    # Jarvis asked a reminder question: the answer belongs there.
+    if conversation_id in reminder_chat._waiting:
+        return None
+    if _SYNC.search(message):
+        return await _sync(conn, tz.key)
+    if _REMINDER.search(message):
+        outcome = await _before_event(conn, conversation_id, message, now)
+        if not outcome:
+            _last.pop(conversation_id, None)  # "it" now means a reminder.
+        return outcome
+    return await _route(conn, conversation_id, message, now)
 
 
 async def _route(conn, conversation_id, message, now) -> Outcome | None:
@@ -508,36 +522,16 @@ async def _apply(conn, conversation_id, intent, message, occurrence, now, scope=
         scope = scope or ("series" if _SERIES.search(message) else "one" if _SINGLE.search(message) else None)
         if scope is None:
             _waiting[conversation_id] = {"kind": "scope", "intent": intent, "message": message, "occurrence": occurrence}
-            return Outcome(f'"{title}" repeats. Just the one {_span(occurrence, now)}, or the whole series?')
+            whole = "every one" if intent == "remind" else "the whole series"
+            return Outcome(f'"{title}" repeats. Just the one {_span(occurrence, now)}, or {whole}?')
     series = repeating and scope == "series"
-    exceptions = [r for r in rows if master and r["series_id"] == master["id"]]
+    occurrence = {**occurrence, "event": event}
 
-    # The row that changes: the event, the series, or an exception for one occurrence.
-    if series:
-        target = master
-    elif repeating and not event["series_id"]:
-        length = event["ends_at"] - event["starts_at"]
-        original = occurrence["original"]
-        target = store.new_event(
-            title, original, original + length, event["timezone"], location=event["location"],
-            all_day=event["all_day"], series_id=event["id"], original_start=original,
-            calendar_id=event["calendar_id"],
-        )
-    else:
-        target = event
-    # Undoing a new exception puts the occurrence back as the series has it. Removing the
-    # row instead would hide that day once Google knows about it.
-    previous = (target["id"], by_id.get(target["id"]) or (dict(target) if target["series_id"] else None))
+    if intent == "remind":
+        return await _remind(conn, conversation_id, message, rows, occurrence, master or event, series, now)
 
     if intent == "cancel":
-        undo_entries = [previous]
-        if series:
-            undo_entries += [(r["id"], r) for r in exceptions]
-            await store.remove_event(conn, master)
-        elif target["series_id"]:
-            await store.save_event_db(conn, {**target, "cancelled": True, "dirty": True})
-        else:
-            await store.remove_event(conn, target)
+        undo_entries = await store.cancel(conn, rows, occurrence, series)
         extra_text = " and all its repeats" if series else f" {_span(occurrence, now)}" if repeating else ""
         return Outcome(f'Cancelled "{title}"{extra_text}.', _remember_undo(undo_entries))
 
@@ -549,6 +543,7 @@ async def _apply(conn, conversation_id, intent, message, occurrence, now, scope=
         # Measure from where the series puts this occurrence, not from a one-off change to it.
         old_start = _local_day(master, occurrence["original"], now) if master["all_day"] \
             else occurrence["original"].astimezone(now.tzinfo)
+    target = master if series else event
     start = resolve(when, now, previous=old_start) if when.has_any else (old_start if new_time else None)
     if start is None or (start <= now and not target["all_day"]) or not new_time:
         _waiting[conversation_id] = {"kind": "new_time", "occurrence": occurrence, "scope": scope}
@@ -567,40 +562,76 @@ async def _apply(conn, conversation_id, intent, message, occurrence, now, scope=
         if target["all_day"]:
             end = start + (extra["length"] or timedelta(hours=1))
         starts_at, ends_at = start, end
-    changed = {**target, "starts_at": starts_at, "ends_at": ends_at, "all_day": all_day, "dirty": True}
-    undo_entries = [previous]
+    try:
+        changed, undo_entries = await store.change(conn, rows, occurrence, series, starts_at, ends_at, all_day)
+    except store.FixedDay:
+        return Outcome(f'I can only change the time of "{title}" here. Move its day in Google Calendar.')
 
-    if series:
-        # Shift the series by the same number of days, at the new clock time.
-        shift = (start.date() - old_start.date()).days
-        rule = master["recurrence"]
-        if shift:
-            fixed = any(re.search(r"BYMONTHDAY|BYSETPOS|BYDAY=[^;]*\d", line) for line in rule)
-            if fixed:
-                return Outcome(f'I can only change the time of "{title}" here. Move its day in Google Calendar.')
-            rule = [re.sub(r"BYDAY=([A-Z,]+)", lambda m: "BYDAY=" + ",".join(
-                _CODES[(_CODES.index(d) + shift) % 7] for d in m[1].split(",")), line) for line in rule]
-        zone = timezone.utc if all_day else ZoneInfo(master["timezone"])
-        first = master["starts_at"].astimezone(zone)
-        clock = starts_at.astimezone(zone).time()
-        moved = datetime.combine(first.date() + timedelta(days=shift), clock, zone)
-        changed.update(starts_at=moved, ends_at=moved + (ends_at - starts_at), recurrence=rule)
-        # Old one-off changes no longer line up with the new times.
-        for exception in exceptions:
-            undo_entries.append((exception["id"], exception))
-            await store.delete_event_db(conn, exception["id"])
-
-    await store.save_event_db(conn, changed)
     shown = {"event": changed, "start": start, "end": end}
     if all_day:
         shown.update(start=datetime.combine(start.date(), time(), now.tzinfo))
         shown.update(end=shown["start"] + (ends_at - starts_at))
     what = f'all of "{title}" to {_spoken_rule(changed["recurrence"][0])}, next' if series else f'"{title}" to'
-    others = [r for r in rows if r["id"] != target["id"] and r not in exceptions]
     return Outcome(
-        f"Moved {what} {_span(shown, now)}." + _clash(others + [changed], shown),
+        f"Moved {what} {_span(shown, now)}." + _clash(await store.list_events_db(conn), shown),
         _remember_undo(undo_entries),
     )
+
+
+async def _remind(conn, conversation_id, message, rows, occurrence, master, series, now) -> Outcome:
+    offset = int(_offset(_BEFORE.search(message)).total_seconds())
+    title = occurrence["event"]["title"]
+    try:
+        reminder, due = await event_reminders.add(
+            conn, rows, master["id"], occurrence["original"], offset, series, now.tzinfo.key, now
+        )
+    except event_reminders.Passed:
+        return Outcome(f'That time has already passed for "{title}", so no reminder was set.')
+    reminder_chat._last[conversation_id] = reminder["id"]  # "cancel it" means the reminder now.
+    _last.pop(conversation_id, None)
+    every = ", and before every one after that" if series else ""
+    return Outcome(
+        f'Reminder set for "{title}": {describe(due, now)}{every}.',
+        reminder_chat._remember_undo(reminder["id"], None),
+    )
+
+
+def _offset(match: re.Match) -> timedelta:
+    amount = (match["amount"] or match["late_amount"]).lower()
+    if amount == "half an hour":
+        return timedelta(minutes=30)
+    number, unit = amount.rsplit(" ", 1)
+    return _duration(number, unit)
+
+
+async def _before_event(conn, conversation_id, message, now) -> Outcome | None:
+    """"Remind me 10 minutes before the dentist". None if no event is meant."""
+    match = _BEFORE.search(message)
+    if not match:
+        return None
+    named = parse(match["name"] or match["late_name"], now)
+    words = _words(named.rest) - {"every", "all", "each", "event", "next"}
+    if not words:
+        return None
+    day = named.day
+    if day is None and named.weekday is not None:
+        day = now.date() + timedelta(days=(named.weekday - now.weekday()) % 7)
+    unique = {}
+    for occurrence in store.occurrences(await store.list_events_db(conn), now, now + timedelta(days=400)):
+        event = occurrence["event"]
+        if words <= _words(event["title"]) and (not day or occurrence["start"].date() == day) \
+                and occurrence["start"] > now:
+            unique.setdefault(event["series_id"] or event["id"], occurrence)
+    matches = list(unique.values())
+    if not matches:
+        return None
+    scope = "series" if re.search(r"\b(?:every|all|each)\b", message, re.I) else \
+        "one" if re.search(r"\b(?:just|only|this|next)\b", message, re.I) else None
+    if len(matches) > 1:
+        _waiting[conversation_id] = {"kind": "which", "intent": "remind", "message": message, "matches": matches}
+        listed = "\n".join(f"- {_named(o, now)}" for o in matches)
+        return Outcome(f"Which one do you mean?\n{listed}")
+    return await _apply(conn, conversation_id, "remind", message, matches[0], now, scope)
 
 
 async def _answer(conn, conversation_id, message, waiting, now) -> Outcome | None:
@@ -611,7 +642,7 @@ async def _answer(conn, conversation_id, message, waiting, now) -> Outcome | Non
     if kind == "title":
         return await _create(conn, conversation_id, f"{waiting['message']} {message}", None, now)
     if kind == "scope":
-        scope = "series" if _SERIES.search(message) or re.search(r"\bwhole\b", message, re.I) else \
+        scope = "series" if _SERIES.search(message) or re.search(r"\b(?:whole|every)\b", message, re.I) else \
             "one" if _SINGLE.search(message) else None
         if scope is None:
             return None

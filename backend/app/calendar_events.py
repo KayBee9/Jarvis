@@ -1,4 +1,5 @@
-"""Calendar event storage and the expansion of repeating events (RRULE)."""
+"""Calendar event storage, repeating events (RRULE), and moving or cancelling them."""
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -12,6 +13,7 @@ _FIELDS = (
     "dirty", "deleted",
 )
 _COLUMNS = ", ".join(_FIELDS)
+DAY_CODES = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
 
 
 def new_event(title: str, starts_at: datetime, ends_at: datetime, timezone_name: str, **extra) -> dict:
@@ -151,3 +153,92 @@ def overlapping(events: list[dict], occurrence: dict) -> list[str]:
         if not other["event"]["all_day"]
         and not own & {other["event"]["id"], other["event"]["series_id"]}
     ]
+
+
+class FixedDay(Exception):
+    """The series is pinned to a day that can't be shifted, e.g. the second Friday."""
+
+
+def _previous(rows: list[dict], target: dict) -> tuple[UUID, dict | None]:
+    """What undo should restore. A new exception is undone by restoring the occurrence as
+    the series has it: removing the row would hide that day once Google knows about it."""
+    stored = next((r for r in rows if r["id"] == target["id"]), None)
+    return target["id"], stored or (dict(target) if target["series_id"] else None)
+
+
+def _target(rows: list[dict], occurrence: dict, series: bool) -> tuple[dict, dict | None]:
+    """The row to change (the event, its series, or a new exception) and its series."""
+    event = occurrence["event"]
+    master = next((r for r in rows if r["id"] == event["series_id"]), None) if event["series_id"] else event
+    if series:
+        return master, master
+    if event["recurrence"] and not event["series_id"]:
+        original = occurrence["original"]
+        return new_event(
+            event["title"], original, original + (event["ends_at"] - event["starts_at"]),
+            event["timezone"], location=event["location"], all_day=event["all_day"],
+            series_id=event["id"], original_start=original, calendar_id=event["calendar_id"],
+        ), master
+    return event, master
+
+
+async def cancel(conn, rows: list[dict], occurrence: dict, series: bool) -> list:
+    """Cancel an event, a series, or one occurrence. Returns what undo needs."""
+    target, master = _target(rows, occurrence, series)
+    undo = [_previous(rows, target)]
+    if series:
+        undo += [(r["id"], r) for r in rows if r["series_id"] == master["id"]]
+        await remove_event(conn, master)
+    elif target["series_id"]:
+        await save_event_db(conn, {**target, "cancelled": True, "dirty": True})
+    else:
+        await remove_event(conn, target)
+    return undo
+
+
+async def change(
+    conn, rows: list[dict], occurrence: dict, series: bool, starts_at: datetime, ends_at: datetime,
+    all_day: bool, *, retime: bool = True, recurrence: list[str] | None = None, **details,
+) -> tuple[dict, list]:
+    """Move or edit. `starts_at` and `ends_at` are the occurrence's new times; `details` may
+    hold a title and location. Returns the saved row and what undo needs."""
+    target, master = _target(rows, occurrence, series)
+    undo = [_previous(rows, target)]
+    exceptions = [r for r in rows if series and r["series_id"] == master["id"]]
+    changed = {**target, **details, "dirty": True}
+    if recurrence is not None:
+        changed["recurrence"] = recurrence
+
+    if retime and series:
+        # Shift the series by the same number of days, at the new clock time.
+        zone = timezone.utc if all_day else ZoneInfo(master["timezone"])
+        shift = (starts_at.astimezone(zone).date() - occurrence["original"].astimezone(zone).date()).days
+        if shift and recurrence is None:
+            if any(re.search(r"BYMONTHDAY|BYSETPOS|BYDAY=[^;]*\d", line) for line in master["recurrence"]):
+                raise FixedDay
+            changed["recurrence"] = [
+                re.sub(r"BYDAY=([A-Z,]+)", lambda m: "BYDAY=" + ",".join(
+                    DAY_CODES[(DAY_CODES.index(d) + shift) % 7] for d in m[1].split(",")), line)
+                for line in master["recurrence"]
+            ]
+        first = master["starts_at"].astimezone(zone)
+        moved = datetime.combine(first.date() + timedelta(days=shift), starts_at.astimezone(zone).time(), zone)
+        changed.update(starts_at=moved, ends_at=moved + (ends_at - starts_at), all_day=all_day)
+    elif retime:
+        changed.update(starts_at=starts_at, ends_at=ends_at, all_day=all_day)
+    elif recurrence is not None:
+        changed.update(starts_at=target["starts_at"], ends_at=target["ends_at"])
+
+    if recurrence is not None and changed["recurrence"]:
+        actual = first_start(changed) or changed["starts_at"]
+        changed.update(starts_at=actual, ends_at=actual + (changed["ends_at"] - changed["starts_at"]))
+
+    for exception in exceptions:
+        undo.append((exception["id"], exception))
+        if retime or recurrence is not None:
+            # Old one-off changes no longer line up with the new times.
+            await delete_event_db(conn, exception["id"])
+        elif details:
+            await save_event_db(conn, {**exception, **details, "dirty": True})
+    await save_event_db(conn, changed)
+    return changed, undo

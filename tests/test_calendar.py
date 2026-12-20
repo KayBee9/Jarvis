@@ -5,8 +5,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app import calendar_chat, calendar_events, google_sync, main, reminder_chat, reminders
-from app.models import ChatRequest
+from app import calendar_api, calendar_chat, calendar_events, event_reminders, google_sync, main, reminder_chat, reminders
+from app.models import CalendarEventRequest, CalendarEventUpdateRequest, ChatRequest, EventReminder
 
 TZ = ZoneInfo("Europe/Berlin")
 NOW = datetime(2026, 12, 18, 14, 0, tzinfo=TZ)  # a Friday
@@ -39,6 +39,36 @@ def store(monkeypatch):
     monkeypatch.setattr(calendar_events, "save_event_db", save)
     monkeypatch.setattr(calendar_events, "delete_event_db", delete)
     monkeypatch.setattr(reminders, "list_reminders_db", reminder_listing)
+    links = {}
+
+    async def create_reminder(conn, content, due_at, repeat, timezone_name):
+        row = dict(id=uuid4(), content=content, due_at=due_at, anchor_at=due_at, repeat=repeat,
+                   timezone=timezone_name, snoozed_until=None, completed_at=None)
+        pending.append(row)
+        return dict(row)
+
+    async def get_reminder(conn, reminder_id):
+        return next((dict(r) for r in pending if r["id"] == reminder_id), None)
+
+    async def update_reminder(conn, reminder):
+        pending[[r["id"] for r in pending].index(reminder["id"])] = dict(reminder)
+
+    async def delete_reminder(conn, reminder_id):
+        pending[:] = [r for r in pending if r["id"] != reminder_id]
+        links.pop(reminder_id, None)
+
+    async def list_links(conn):
+        return [dict(link) for link in links.values()]
+
+    async def save_link(conn, link):
+        links[link["reminder_id"]] = dict(link)
+
+    monkeypatch.setattr(reminders, "create_reminder_db", create_reminder)
+    monkeypatch.setattr(reminders, "get_reminder_db", get_reminder)
+    monkeypatch.setattr(reminders, "update_reminder_db", update_reminder)
+    monkeypatch.setattr(reminders, "delete_reminder_db", delete_reminder)
+    monkeypatch.setattr(event_reminders, "list_links_db", list_links)
+    monkeypatch.setattr(event_reminders, "save_link_db", save_link)
     for state in (calendar_chat._waiting, calendar_chat._last, calendar_chat._undo,
                   reminder_chat._waiting, reminder_chat._last):
         state.clear()
@@ -301,3 +331,115 @@ def test_undo_bar_is_labelled_for_the_calendar(store, fake_db):
         return response
 
     assert asyncio.run(scenario()).headers["x-undo-label"] == "Calendar updated"
+
+
+def ringing(store):
+    """When each live reminder will ring."""
+    return [r["due_at"] for r in store.reminders if not r["completed_at"]]
+
+
+def refresh():
+    asyncio.run(event_reminders.refresh(None, NOW))
+
+
+@pytest.mark.parametrize("message", [
+    "remind me 10 minutes before the dentist", "remind me about the dentist 10 minutes before",
+])
+def test_reminder_before_an_event_follows_it(store, message):
+    say("add dentist next tuesday at 3")
+    reply = say(message).reply
+    assert reply.startswith('Reminder set for "dentist"') and ringing(store) == [at(12, 22, 14, 50)]
+    say("move dentist to wednesday at 5")
+    assert ringing(store) == [at(12, 23, 16, 50)]
+    cancelled = say("cancel dentist")
+    assert ringing(store) == []
+    undo(cancelled)
+    assert ringing(store) == [at(12, 23, 16, 50)]
+
+
+def test_a_reminder_the_user_cancelled_stays_cancelled(store):
+    say("add dentist next tuesday at 3")
+    say("remind me an hour before the dentist")
+    store.reminders[0]["completed_at"] = NOW
+    say("move dentist to wednesday at 5")
+    assert ringing(store) == []
+
+
+def test_other_reminder_requests_are_passed_on(store):
+    say("add dentist next tuesday at 3")
+    assert say("remind me 10 minutes before the meeting to call Mom") is None
+    assert say("remind me at 5 to stretch") is None
+    assert store.reminders == []
+
+
+def test_repeating_event_asks_one_or_every(store):
+    say("add gym every monday at 7am")
+    assert "or every one" in say("remind me 30 minutes before gym").reply
+    say("every one")
+    assert ringing(store) == [at(12, 21, 6, 30)]
+    say("cancel just this gym")
+    refresh()
+    assert ringing(store) == [at(12, 28, 6, 30)]
+
+
+def test_done_moves_an_every_occurrence_reminder_on(store, monkeypatch):
+    say("add gym every monday at 7am")
+    say("remind me 30 minutes before every gym")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(event_reminders, "datetime", Clock)
+    assert asyncio.run(event_reminders.advance(None, dict(store.reminders[0])))
+    assert ringing(store) == [at(12, 28, 6, 30)]
+
+
+def listed(days=40):
+    start = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return asyncio.run(calendar_api.list_occurrences(start, start + timedelta(days=days), "Europe/Berlin", conn=True))
+
+
+def request(**changes):
+    start = (datetime.now(TZ) + timedelta(days=2)).replace(hour=15, minute=0, second=0, microsecond=0)
+    fields = dict(title="dentist", start=start, end=start + timedelta(hours=1), timezone="Europe/Berlin", repeat="")
+    return {**fields, **changes}
+
+
+def as_update(item, **changes):
+    fields = dict(title=item["title"], start=item["start"], end=item["end"], original=item["original"],
+                  timezone="Europe/Berlin", repeat=item["repeat"] if item["repeat"] != "custom" else None)
+    return CalendarEventUpdateRequest(**{**fields, **changes})
+
+
+def test_panel_add_edit_delete_with_reminder(store):
+    reminder = EventReminder(seconds=600)
+    asyncio.run(calendar_api.create_event(CalendarEventRequest(**request(reminder=reminder)), conn=True))
+    (item,) = listed()
+    assert item["reminder"] == {"seconds": 600, "every": False}
+    later = item["start"] + timedelta(hours=2)
+    asyncio.run(calendar_api.update_event(item["id"], as_update(item, start=later, end=later + timedelta(hours=1)), conn=True))
+    (moved,) = listed()
+    assert moved["start"] == later and ringing(store) == [later - timedelta(minutes=10)]
+    asyncio.run(calendar_api.delete_event(moved["id"], moved["original"], "one", conn=True))
+    assert listed() == [] and ringing(store) == []
+
+
+def test_panel_edits_one_occurrence_or_the_series(store):
+    asyncio.run(calendar_api.create_event(CalendarEventRequest(**request(repeat="weekly")), conn=True))
+    first, second = listed()[:2]
+    asyncio.run(calendar_api.update_event(first["id"], as_update(first, title="checkup"), conn=True))
+    assert [o["title"] for o in listed()[:2]] == ["checkup", "dentist"]
+    asyncio.run(calendar_api.update_event(second["id"], as_update(second, title="cleaning", scope="series"), conn=True))
+    assert {o["title"] for o in listed()} == {"cleaning"}
+    third = listed()[2]
+    asyncio.run(calendar_api.delete_event(third["id"], third["original"], "series", conn=True))
+    assert listed() == []
+
+
+def test_panel_rejects_a_reminder_that_has_passed_without_saving(store):
+    payload = CalendarEventRequest(**request(reminder=EventReminder(seconds=10 * 86400 // 4)))
+    with pytest.raises(calendar_api.HTTPException):
+        asyncio.run(calendar_api.create_event(payload, conn=True))
+    assert store.rows == {}
