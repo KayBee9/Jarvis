@@ -96,6 +96,9 @@ def _event_when(message: str, now: datetime, moving: bool = False) -> tuple[When
             text = text[: match.start()] + match.expand(put) + text[match.end():]
         return match
 
+    # "at 3.30", as speech-to-text may write it.
+    text = re.sub(r"\b(at|to|from|until|till|between) (\d{1,2})\.([0-5]\d)\b", r"\1 \2:\3", text, flags=re.I)
+
     if take(r"\b(?:as an? )?all[- ]day\b"):
         extra["all_day"] = True
 

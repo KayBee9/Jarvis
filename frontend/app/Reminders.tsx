@@ -14,6 +14,7 @@ type Reminder = {
 type Props = {
   apiBaseUrl: string;
   undoToken: string | null;
+  undoLabel: string | null;
   onUndoClose: () => void;
   onAlert: (text: string) => void;
 };
@@ -27,7 +28,7 @@ const SNOOZES: [string, number][] = [
 const buttonClass = "rounded-full border border-border px-3 py-1 text-xs text-muted hover:text-foreground";
 
 // Due-reminder alerts and the Undo bar shown after a reminder is set or changed.
-export default function Reminders({ apiBaseUrl, undoToken, onUndoClose, onAlert }: Props) {
+export default function Reminders({ apiBaseUrl, undoToken, undoLabel, onUndoClose, onAlert }: Props) {
   const [due, setDue] = useState<Reminder[]>([]);
   // The alert whose custom snooze field is open, and what has been typed into it.
   const [custom, setCustom] = useState<{ id: string; amount: string; unit: number } | null>(null);
@@ -162,7 +163,7 @@ export default function Reminders({ apiBaseUrl, undoToken, onUndoClose, onAlert 
 
       {undoToken && (
         <div className="fixed left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-full border border-border bg-background px-4 py-2 text-xs shadow-lg">
-          <span>Reminders updated</span>
+          <span>{undoLabel ?? "Reminders updated"}</span>
           <button
             type="button"
             onClick={async () => {

@@ -5,7 +5,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app import calendar_chat, calendar_events, google_sync, reminder_chat, reminders
+from app import calendar_chat, calendar_events, google_sync, main, reminder_chat, reminders
+from app.models import ChatRequest
 
 TZ = ZoneInfo("Europe/Berlin")
 NOW = datetime(2026, 12, 18, 14, 0, tzinfo=TZ)  # a Friday
@@ -70,6 +71,7 @@ def times(store, days=60):
     [
         ("add dentist next tuesday 3 to 4pm", "dentist", at(12, 22, 15), at(12, 22, 16)),
         ("add dentist tomorrow at 3", "dentist", at(12, 19, 15), at(12, 19, 16)),
+        ("Add lunch tomorrow at 3.30.", "lunch", at(12, 19, 15, 30), at(12, 19, 16, 30)),
         ("add a meeting tomorrow 9 to 10", "meeting", at(12, 19, 9), at(12, 19, 10)),
         ("schedule a meeting with Bob on monday from 11 to 1pm", "meeting with Bob", at(12, 21, 11), at(12, 21, 13)),
         ("put lunch in my calendar tomorrow 12:00-12:45", "lunch", at(12, 19, 12), at(12, 19, 12, 45)),
@@ -289,3 +291,13 @@ def test_sync_reads_a_series_with_a_removed_occurrence(store, google):
     google.remote = [{"id": "gym", "status": "cancelled"}]
     say("sync my calendar")
     assert store.rows == {}
+
+
+def test_undo_bar_is_labelled_for_the_calendar(store, fake_db):
+    async def scenario():
+        response = await main.chat(ChatRequest(message="add dentist tomorrow at 3"), conn=fake_db.conn)
+        async for _ in response.body_iterator:
+            pass
+        return response
+
+    assert asyncio.run(scenario()).headers["x-undo-label"] == "Calendar updated"

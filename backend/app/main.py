@@ -68,7 +68,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Conversation-Id", "X-Reminder-Undo"],
+    expose_headers=["X-Conversation-Id", "X-Reminder-Undo", "X-Undo-Label"],
 )
 
 # Counts active SSE subscribers per conversation. When 0, the entry is removed.
@@ -256,6 +256,7 @@ async def chat(
     relevant_memories: list[str] = []
     previous_summaries: list[str] = []
     reminder: reminder_chat.Outcome | None = None
+    calendar: reminder_chat.Outcome | None = None
 
     if conn:
         if not conversation_id:
@@ -272,9 +273,10 @@ async def chat(
         relevant_memories = [m["content"] for m in memory_rows]
         previous_summaries = await fetch_conversation_summary(conn, conversation_id)
         # Calendar first; it passes on anything that is about reminders.
-        reminder = await calendar_chat.handle_message(
+        calendar = await calendar_chat.handle_message(
             conn, conversation_id, payload.message, payload.timezone
-        ) or await reminder_chat.handle_message(
+        )
+        reminder = calendar or await reminder_chat.handle_message(
             conn, conversation_id, payload.message, payload.timezone
         )
     else:
@@ -308,6 +310,8 @@ async def chat(
     headers = {"X-Conversation-Id": str(conversation_id)}
     if reminder and reminder.undo_token:
         headers["X-Reminder-Undo"] = reminder.undo_token
+        if calendar:
+            headers["X-Undo-Label"] = "Calendar updated"
 
     return StreamingResponse(
         event_stream(),

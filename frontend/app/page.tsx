@@ -61,6 +61,8 @@ export default function Home() {
 
   // Undo token for the reminder action Jarvis just took, if any.
   const [reminderUndo, setReminderUndo] = useState<string | null>(null);
+  // Text beside the Undo button, when it isn't about a reminder.
+  const [undoLabel, setUndoLabel] = useState<string | null>(null);
 
   // ID of the memory are successfully saved
   const [savedMemoryId, setSavedMemoryId] = useState<Set<string>>(new Set());
@@ -317,6 +319,7 @@ export default function Home() {
       }
 
       setReminderUndo(response.headers.get("X-Reminder-Undo"));
+      setUndoLabel(response.headers.get("X-Undo-Label"));
 
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
@@ -636,6 +639,7 @@ export default function Home() {
       <Reminders
         apiBaseUrl={apiBaseUrl}
         undoToken={reminderUndo}
+        undoLabel={undoLabel}
         onUndoClose={() => setReminderUndo(null)}
         onAlert={(text) => {
           // Don't talk over a recording or a reply that's on its way.
