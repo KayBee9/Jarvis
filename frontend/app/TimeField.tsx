@@ -3,12 +3,12 @@
 import { useCallback, useState } from "react";
 
 const HOURS = Array.from({ length: 12 }, (_, i) => i + 1);
-const MINUTES = Array.from({ length: 60 }, (_, i) => i);
+const MINUTES = Array.from({ length: 12 }, (_, i) => i * 5);
 const pad = (n: number) => String(n).padStart(2, "0");
 
 const bubble = "flex h-11 min-w-11 shrink-0 items-center justify-center rounded-full border px-3 text-sm";
-const idle = "border-border text-foreground hover:border-foreground";
-const chosen = "border-foreground bg-foreground text-background";
+// The choices in an open column are plain numbers; the current one stands out by weight.
+const choice = "flex h-9 min-w-11 shrink-0 items-center justify-center text-sm";
 
 type Props = {
   label: string;
@@ -31,9 +31,12 @@ export default function TimeField({ label, value, onChange }: Props) {
     if (column && current) column.scrollTop = current.offsetTop - (column.clientHeight - current.clientHeight) / 2;
   }, []);
 
+  // A time such as 2:07, set by voice or Google, stays listed until another is picked.
+  const minutes = MINUTES.includes(minute) ? MINUTES : [...MINUTES, minute].sort((a, b) => a - b);
+
   const columns = [
     { name: "hour", options: HOURS, current: hour, text: String, pick: (h: number) => set(h, minute, isPm) },
-    { name: "minute", options: MINUTES, current: minute, text: pad, pick: (m: number) => set(hour, m, isPm) },
+    { name: "minute", options: minutes, current: minute, text: pad, pick: (m: number) => set(hour, m, isPm) },
   ];
 
   return (
@@ -57,7 +60,7 @@ export default function TimeField({ label, value, onChange }: Props) {
           type="button"
           onClick={() => set(hour, minute, !isPm)}
           aria-label={`${label}: ${isPm ? "PM" : "AM"}, tap to change`}
-          className={`${bubble} ${idle} ml-1`}
+          className={`${bubble} border-border text-foreground hover:border-foreground ml-1`}
         >
           {isPm ? "PM" : "AM"}
         </button>
@@ -78,7 +81,7 @@ export default function TimeField({ label, value, onChange }: Props) {
                   onClick={() => column.pick(option)}
                   aria-pressed={option === column.current}
                   aria-label={`${column.text(option)} ${column.name}`}
-                  className={`${bubble} ${option === column.current ? chosen : idle}`}
+                  className={`${choice} ${option === column.current ? "text-lg font-bold text-foreground" : "text-muted hover:text-foreground"}`}
                 >
                   {column.text(option)}
                 </button>
