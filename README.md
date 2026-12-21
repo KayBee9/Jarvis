@@ -15,7 +15,7 @@ Jarvis is a work in progress; the roadmap at the bottom lays out what's still ah
 - **LLM-driven memory reconciliation** — the assistant classifies each new fact against similar existing memories as `ADD`, `REPLACE`, `DELETE`, or `SKIP`, and destructive actions surface as pending changes for user approval.
 - **Batched fact extraction** — memory extraction runs on windows of conversation rather than per-message, giving the extractor context to distinguish durable traits from transient intent, and running many fewer LLM calls than a naive approach.
 - **Voice pipeline with barge-in** — tap the mic while Jarvis is speaking and audio stops immediately. Browser-side VAD auto-ends the recording when you finish talking. iOS Safari autoplay is worked around with a silent-WAV unlock on first tap.
-- **Runs entirely on your machine** — local LLM via Ollama, local embeddings via `sentence-transformers`, local Piper TTS, local Whisper STT. The database can run locally in Docker too (see [Local Postgres](#local-postgres-optional)); Supabase still works as a fallback.
+- **Runs entirely on your machine** — local LLM via Ollama, local embeddings via `sentence-transformers`, local Piper TTS, local Whisper STT. The database can run locally in Docker too (see [Database](#database)); Supabase still works as a fallback.
 
 ## Architecture
 
@@ -163,23 +163,7 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 Health check: `curl http://localhost:8000/health`.
 
-#### Local Postgres (optional)
-
-Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL2 backend on Windows), then from the repo root:
-
-```powershell
-docker compose up -d
-```
-
-Set this in `backend/.env` and run `python migrate.py`:
-
-```
-DATABASE_URL=postgresql://jarvis:jarvis@localhost:5432/jarvis
-```
-
-The container uses the `pgvector/pgvector:pg17` image, listens on `127.0.0.1` only, and keeps its data in the `jarvis_pgdata` volume. To use Supabase instead, put its connection string in `DATABASE_URL`.
-
-**Backups:** the data lives only on your machine, so back it up. `.\scripts\backup-db.ps1` writes a dump to `backups/` (git-ignored) and keeps the newest 14. Schedule it with Task Scheduler; the restore command is in the script's header.
+Using the local Docker database? See [Database](#database) for setup, backups and restore.
 
 ### Frontend
 
@@ -214,6 +198,104 @@ tailscale cert --cert-file certs/jarvis.crt --key-file certs/jarvis.key <your-ho
 `start.ps1` and `npm run dev` both load those two files. Then point the config at your hostname: `FRONTEND_ORIGIN` in `backend/.env`, `NEXT_PUBLIC_API_BASE_URL` in `frontend/.env.local`, and `allowedDevOrigins` in `frontend/next.config.ts`. The last two files are machine-specific and not committed, so create them locally.
 
 To run without Tailscale, start the frontend with `npx next dev`, because `npm run dev` requires the certificates.
+
+## Database
+
+Jarvis stores conversations, messages, memories, reminders and calendar events in Postgres with the `pgvector` extension. The default setup runs Postgres in Docker on your own machine; Supabase still works as a fallback by putting its connection string in `DATABASE_URL`.
+
+Because the data lives only on your machine, **you are responsible for backing it up** (see [Backups](#backups)).
+
+### Requirements
+
+[Docker Desktop](https://www.docker.com/products/docker-desktop/) with the WSL2 backend. In its settings, enable "Start Docker Desktop when you sign in" so the database is available after a reboot. Check the install with `docker --version`.
+
+### Starting and stopping
+
+From the repo root:
+
+```powershell
+docker compose up -d      # start (creates the database on first run)
+docker compose ps         # check that it is running
+docker compose stop       # stop, keeping the data
+```
+
+The container restarts automatically with Docker Desktop. Data is stored in the `jarvis_pgdata` Docker volume and survives stop, restart and `docker compose down`. **`docker compose down -v` deletes the volume and all data.**
+
+Then point the backend at it in `backend/.env` and create the tables:
+
+```
+DATABASE_URL=postgresql://jarvis:jarvis@localhost:5432/jarvis
+```
+
+```powershell
+cd backend
+python migrate.py
+```
+
+### Login details
+
+| | |
+|---|---|
+| Host | `localhost` |
+| Port | `5432` |
+| Database | `jarvis` |
+| User | `jarvis` |
+| Password | `jarvis` |
+
+The port is bound to `127.0.0.1`, so the database is only reachable from your own PC, not from other devices on your network. The credentials are set in `docker-compose.yml`; they only apply when the database is first created, so changing them later requires recreating the volume.
+
+For a quick look without any extra tools:
+
+```powershell
+docker compose exec db psql -U jarvis -d jarvis
+```
+
+Useful commands: `\dt` lists tables, `select * from memories limit 10;` shows memories, `\q` quits.
+
+### Connecting DBeaver
+
+1. Install [DBeaver Community](https://dbeaver.io/download/) and make sure the database is running.
+2. Choose Database, New Database Connection, PostgreSQL.
+3. Enter the login details above (host `localhost`, port `5432`, database `jarvis`, user `jarvis`, password `jarvis`).
+4. Click "Test Connection". DBeaver offers to download the Postgres driver the first time; accept.
+5. Click Finish. The tables are under `jarvis` / Databases / jarvis / Schemas / public / Tables.
+
+Edit memories through Jarvis rather than by hand in DBeaver: changing `content` directly does not update the `embedding` column, so search would use stale vectors.
+
+### Backups
+
+```powershell
+.\scripts\backup-db.ps1
+```
+
+This writes `backups\jarvis-<date>_<time>.dump` in the repo root and keeps the newest 14 dumps. The `backups/` folder is git-ignored. The database container must be running.
+
+The backups sit on the same disk as the database, so copy the folder to an external drive or a cloud-synced folder now and then.
+
+### Restoring
+
+Restoring replaces the current data with the contents of the dump. From the repo root, with the database running:
+
+```powershell
+docker compose cp backups\<file>.dump db:/tmp/restore.dump
+docker compose exec db pg_restore -U jarvis -d jarvis --clean --if-exists /tmp/restore.dump
+```
+
+Replace `<file>` with the name of the backup you want. Stop the backend first so nothing writes during the restore.
+
+### Automatic backups
+
+Use Windows Task Scheduler to run the backup daily:
+
+1. Open Task Scheduler and choose Create Task (not "Create Basic Task").
+2. General tab: name it `Jarvis DB backup`.
+3. Triggers tab: New, Daily, at a time your PC is usually on (for example 12:00). Tick "Run task as soon as possible after a scheduled start is missed" on the Settings tab so missed runs happen later.
+4. Actions tab: New, Start a program.
+   - Program/script: `powershell.exe`
+   - Add arguments: `-NoProfile -ExecutionPolicy Bypass -File "C:\path\to\Jarvis\scripts\backup-db.ps1"`
+5. Click OK.
+
+Test it by right-clicking the task and choosing Run, then check that a new file appears in `backups\`. Docker Desktop must be running at that time, otherwise the backup fails.
 
 ## Running the Tests
 
