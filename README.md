@@ -179,6 +179,8 @@ DATABASE_URL=postgresql://jarvis:jarvis@localhost:5432/jarvis
 
 The container uses the `pgvector/pgvector:pg17` image, listens on `127.0.0.1` only, and keeps its data in the `jarvis_pgdata` volume. To use Supabase instead, put its connection string in `DATABASE_URL`.
 
+**Backups:** the data lives only on your machine, so back it up. `.\scripts\backup-db.ps1` writes a dump to `backups/` (git-ignored) and keeps the newest 14. Schedule it with Task Scheduler; the restore command is in the script's header.
+
 ### Frontend
 
 ```bash
