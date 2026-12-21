@@ -339,7 +339,6 @@ Three knobs in `frontend/app/page.tsx` inside `startRecording`:
 ## Roadmap
 
 - **LoRA fine-tuning** on samples of my own writing, converted to GGUF and loaded via Ollama's `Modelfile`.
-- **Built-in calendar and reminders** — own tables and CRUD, so Jarvis can create/query/update events conversationally without an external API.
 - **Smarter memory retrieval** as the memory set grows — semantic top-k, always-included core facts, or LLM-decided retrieval via tool calls.
 - **Voice-reactive Jarvis orb** — sync the background pulse to the TTS output stream via `AnalyserNode`.
 - **Tauri desktop app** bundling LLM, voice models, and Postgres for one-click install.
