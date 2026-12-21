@@ -15,6 +15,7 @@ Jarvis is a work in progress; the roadmap at the bottom lays out what's still ah
 - **LLM-driven memory reconciliation** — the assistant classifies each new fact against similar existing memories as `ADD`, `REPLACE`, `DELETE`, or `SKIP`, and destructive actions surface as pending changes for user approval.
 - **Batched fact extraction** — memory extraction runs on windows of conversation rather than per-message, giving the extractor context to distinguish durable traits from transient intent, and running many fewer LLM calls than a naive approach.
 - **Voice pipeline with barge-in** — tap the mic while Jarvis is speaking and audio stops immediately. Browser-side VAD auto-ends the recording when you finish talking. iOS Safari autoplay is worked around with a silent-WAV unlock on first tap.
+- **Calendar and reminders by chat or voice** — "remind me in 20 minutes", "move my dentist appointment to Friday", "what's on my calendar tomorrow?". Reminders and events (with repeats, all-day events and event reminders) live in your own database, have side panels in the UI, and every change can be undone. Events optionally sync two-way with a Google calendar.
 - **Runs entirely on your machine** — local LLM via Ollama, local embeddings via `sentence-transformers`, local Piper TTS, local Whisper STT. The database can run locally in Docker too (see [Database](#database)); Supabase still works as a fallback.
 
 ## Architecture
@@ -134,6 +135,16 @@ The `TTSProvider` abstraction is in place for a future voice-cloning swap — se
 | `/api/memory-changes` | GET | List pending `REPLACE`/`DELETE` changes awaiting approval. |
 | `/api/memory-changes/{id}/approve` | POST | Approve a pending change and apply it. |
 | `/api/memory-changes/{id}/skip` | POST | Discard a pending change. |
+| `/api/reminders` | GET | List pending reminders. |
+| `/api/reminders/{id}` | PUT/DELETE | Edit (text, time, repeat, timezone) or delete a reminder. |
+| `/api/reminders/due` | GET | Reminders that are due now; the frontend polls this to show alerts. |
+| `/api/reminders/{id}/dismiss` | POST | Dismiss a due reminder; repeating ones move on to the next occurrence. |
+| `/api/reminders/{id}/snooze` | POST | Snooze a reminder by `seconds`. The schedule itself does not shift. |
+| `/api/reminders/undo/{token}` | POST | Undo the last reminder or calendar change made through chat. |
+| `/api/calendar/occurrences` | GET | Events (repeats expanded) between `start` and `end` (max 100 days), in `timezone_name`. |
+| `/api/calendar/events` | POST | Create an event: title, location, start/end or all-day dates, repeat (`daily`, `weekdays`, `weekly`, `monthly`, `yearly`) and an optional reminder. |
+| `/api/calendar/events/{id}` | PUT | Edit one occurrence or, with `scope: "series"`, the whole series. |
+| `/api/calendar/events/{id}` | DELETE | Delete an occurrence (`original` is required), or the whole series with `scope=series`. |
 | `/api/speak` | POST | Text → WAV bytes via Piper. |
 | `/api/transcribe` | POST | Multipart audio upload → text via faster-whisper. |
 | `/health` | GET | Backend + database health check. |
@@ -185,6 +196,51 @@ ollama pull llama3.2:3b
 ```
 
 The backend will call it on `http://localhost:11434`.
+
+### Google Calendar (optional)
+
+Calendar events always work locally. Optionally, Jarvis can sync them two-way with **one dedicated Google calendar**. Syncing only happens when you ask ("sync my calendar", in chat or by voice), never in the background. If both sides changed the same event, Google wins. One limit: the day of a repeating series can only be moved in Google Calendar, not in Jarvis.
+
+Jarvis refuses to sync with your `primary` calendar on purpose, so a bug or a misheard command can never touch your real events. Use a separate calendar.
+
+**1. Create a calendar for Jarvis**
+
+In [Google Calendar](https://calendar.google.com), next to "Other calendars" choose + and "Create new calendar", and name it (for example "Jarvis"). Open its settings, scroll to "Integrate calendar" and copy the **Calendar ID** (it ends in `@group.calendar.google.com`).
+
+**2. Create Google API credentials**
+
+1. Go to the [Google Cloud Console](https://console.cloud.google.com/) and create a project (for example "Jarvis").
+2. Open APIs & Services, Library, search for "Google Calendar API" and click Enable.
+3. Open APIs & Services, OAuth consent screen (called "Google Auth Platform" in newer consoles). Choose User type "External" and fill in the app name and your email.
+4. Under Audience (or Test users), add your own Google account as a test user.
+5. Open Credentials, Create credentials, OAuth client ID, and choose application type **Desktop app**. Copy the client ID and client secret.
+
+**3. Fill in `backend/.env`**
+
+```
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-client-secret
+GOOGLE_CALENDAR_ID=the-calendar-id-from-step-1@group.calendar.google.com
+GOOGLE_REFRESH_TOKEN=
+```
+
+**4. Sign in once**
+
+```powershell
+cd backend
+python google_auth.py
+```
+
+It prints a link. Open it in your browser, sign in, and allow access. Google shows an "app isn't verified" warning because it is your own app; choose Advanced, then continue. When it finishes, the script prints a `GOOGLE_REFRESH_TOKEN=...` line. Paste it into `backend/.env` and restart the backend.
+
+**5. Use it**
+
+Say or type "sync my calendar". Jarvis answers with how many changes came from Google and how many were sent. If it says Google sync isn't set up yet, one of the four `GOOGLE_` values is missing.
+
+**Troubleshooting**
+- **Sync stops working after about a week:** while the consent screen's publishing status is "Testing", Google expires refresh tokens after 7 days. In the OAuth consent screen, click "Publish app" (it stays private and unverified, which is fine for personal use), then run `python google_auth.py` again for a new token.
+- **`invalid_grant` or "I couldn't sync with Google":** the token was revoked or expired. Run `python google_auth.py` again and replace `GOOGLE_REFRESH_TOKEN`.
+- **Access denied during sign-in:** the Google account you signed in with isn't in the test users list (step 2.4).
 
 ### Multi-device via Tailscale (optional)
 
