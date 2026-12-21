@@ -1,0 +1,19 @@
+# Local Postgres + pgvector for Jarvis.
+# Start with: docker compose up -d
+# Then set DATABASE_URL in backend/.env to
+#   postgresql://jarvis:jarvis@localhost:5432/jarvis
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jarvis
+      POSTGRES_PASSWORD: jarvis
+      POSTGRES_DB: jarvis
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - jarvis_pgdata:/var/lib/postgresql/data
+
+volumes:
+  jarvis_pgdata:

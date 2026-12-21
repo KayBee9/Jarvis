@@ -15,7 +15,7 @@ Jarvis is a work in progress; the roadmap at the bottom lays out what's still ah
 - **LLM-driven memory reconciliation** — the assistant classifies each new fact against similar existing memories as `ADD`, `REPLACE`, `DELETE`, or `SKIP`, and destructive actions surface as pending changes for user approval.
 - **Batched fact extraction** — memory extraction runs on windows of conversation rather than per-message, giving the extractor context to distinguish durable traits from transient intent, and running many fewer LLM calls than a naive approach.
 - **Voice pipeline with barge-in** — tap the mic while Jarvis is speaking and audio stops immediately. Browser-side VAD auto-ends the recording when you finish talking. iOS Safari autoplay is worked around with a silent-WAV unlock on first tap.
-- **Runs entirely on your machine** — local LLM via Ollama, local embeddings via `sentence-transformers`, local Piper TTS, local Whisper STT. The only remote component today is the Postgres backing store, and swapping to local Postgres is a config change.
+- **Runs entirely on your machine** — local LLM via Ollama, local embeddings via `sentence-transformers`, local Piper TTS, local Whisper STT. The database can run locally in Docker too (see [Local Postgres](#local-postgres-optional)); Supabase still works as a fallback.
 
 ## Architecture
 
@@ -59,7 +59,7 @@ Jarvis is a work in progress; the roadmap at the bottom lays out what's still ah
 |---|---|---|
 | Frontend | Next.js 16 (React 19), Tailwind v4 | Dark, minimal, browser-only |
 | Backend | FastAPI, `asyncpg` | Single-process async |
-| Database | Postgres + `pgvector` (Supabase today, local Postgres capable) | Vector search on 384-dim embeddings |
+| Database | Postgres + `pgvector` (local Docker or Supabase) | Vector search on 384-dim embeddings |
 | LLM | Ollama (`llama3.2:3b` default), Anthropic Claude fallback | Swappable behind an `LLMProvider` protocol in `agent.py` |
 | Embeddings | `sentence-transformers` (`all-MiniLM-L6-v2`) | Local, 384-dim, offline |
 | STT | `faster-whisper` (base) | CPU-only |
@@ -150,7 +150,7 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `backend/.env` with your `DATABASE_URL` (Supabase or local Postgres) and `FRONTEND_ORIGIN`. Then download the Piper voice files into `backend/models/piper/`:
+Edit `backend/.env` with your `DATABASE_URL` (local Postgres, see below, or Supabase) and `FRONTEND_ORIGIN`. Then download the Piper voice files into `backend/models/piper/`:
 - [en_US-amy-medium.onnx](https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx)
 - [en_US-amy-medium.onnx.json](https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json)
 
@@ -162,6 +162,22 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 Health check: `curl http://localhost:8000/health`.
+
+#### Local Postgres (optional)
+
+Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL2 backend on Windows), then from the repo root:
+
+```powershell
+docker compose up -d
+```
+
+Set this in `backend/.env` and run `python migrate.py`:
+
+```
+DATABASE_URL=postgresql://jarvis:jarvis@localhost:5432/jarvis
+```
+
+The container uses the `pgvector/pgvector:pg17` image, listens on `127.0.0.1` only, and keeps its data in the `jarvis_pgdata` volume. To use Supabase instead, put its connection string in `DATABASE_URL`.
 
 ### Frontend
 
@@ -240,7 +256,6 @@ Three knobs in `frontend/app/page.tsx` inside `startRecording`:
 
 - **LoRA fine-tuning** on samples of my own writing, converted to GGUF and loaded via Ollama's `Modelfile`.
 - **Built-in calendar and reminders** — own tables and CRUD, so Jarvis can create/query/update events conversationally without an external API.
-- **Local Postgres + pgvector** for full-offline operation. The `DATABASE_URL` abstraction makes this a config-level swap.
 - **Smarter memory retrieval** as the memory set grows — semantic top-k, always-included core facts, or LLM-decided retrieval via tool calls.
 - **Voice-reactive Jarvis orb** — sync the background pulse to the TTS output stream via `AnalyserNode`.
 - **Tauri desktop app** bundling LLM, voice models, and Postgres for one-click install.

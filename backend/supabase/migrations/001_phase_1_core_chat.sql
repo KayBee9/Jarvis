@@ -23,27 +23,5 @@ create index if not exists conversations_user_updated_idx
 
 create index if not exists messages_conversation_created_idx
   on messages (conversation_id, created_at asc);
-
-alter table conversations enable row level security;
-alter table messages enable row level security;
-
-create policy "Users can read own conversations"
-  on conversations for select
-  using (auth.uid() = user_id);
-
-create policy "Users can insert own conversations"
-  on conversations for insert
-  with check (auth.uid() = user_id);
-
-create policy "Users can update own conversations"
-  on conversations for update
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
-
-create policy "Users can read own messages"
-  on messages for select
-  using (auth.uid() = user_id);
-
-create policy "Users can insert own messages"
-  on messages for insert
-  with check (auth.uid() = user_id);
+-- Row-level security policies (Supabase auth.uid()) were removed so this runs on plain Postgres.
+-- Migration 004 drops them anyway.
